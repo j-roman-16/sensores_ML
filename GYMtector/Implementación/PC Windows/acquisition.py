@@ -51,7 +51,18 @@ INTERVAL_MS        = 10
 PLOT_WINDOW_SAMPLES = 500      # Últimos 5 segundos en gráfica
 UI_REFRESH_MS      = 50        # 20 FPS para gráficas fluidas sin sobrecarga
 
-INITIAL_LABELS = ["idle", "chest", "biceps", "triceps"]
+INITIAL_LABELS = [
+    "idle",
+    "biceps-curl",
+    "biceps-hammer",
+    "biceps-incline-curl",
+    "chest-flat-press",
+    "chest-incline-press",
+    "triceps-pushdown",
+    "triceps-french-press",
+    "shoulder-press",
+    "shoulder-lateral-raise",
+]
 
 
 class BleBridge(QObject):
@@ -213,6 +224,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self._update_sample_counter()
 
         # Timer de refresco de datos y gráficas (20 FPS)
         self.ui_timer = QTimer(self)
@@ -275,9 +287,13 @@ class MainWindow(QMainWindow):
         self.label_combo.addItems(INITIAL_LABELS)
         label_layout.addWidget(self.label_combo)
 
+        self.lbl_sample_count = QLabel("Muestras: 0 (Total carpeta: 0)")
+        self.lbl_sample_count.setStyleSheet("font-size: 11px; font-weight: bold; color: #2c3e50;")
+        label_layout.addWidget(self.lbl_sample_count)
+
         add_label_row = QHBoxLayout()
         self.new_label_input = QLineEdit()
-        self.new_label_input.setPlaceholderText("Nueva etiqueta (ej. shoulders)")
+        self.new_label_input.setPlaceholderText("Nueva etiqueta (ej. back-row)")
         self.btn_add_label = QPushButton("+ Añadir")
         add_label_row.addWidget(self.new_label_input)
         add_label_row.addWidget(self.btn_add_label)
@@ -388,6 +404,7 @@ class MainWindow(QMainWindow):
         self.btn_scan.clicked.connect(self._on_scan_clicked)
         self.btn_connect.clicked.connect(self._on_connect_clicked)
         self.btn_pause.clicked.connect(self._on_pause_clicked)
+        self.label_combo.currentTextChanged.connect(self._update_sample_counter)
         self.btn_add_label.clicked.connect(self._on_add_label)
         self.new_label_input.returnPressed.connect(self._on_add_label)
         self.btn_folder.clicked.connect(self._on_choose_folder)
@@ -401,6 +418,21 @@ class MainWindow(QMainWindow):
     def _log(self, msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
         self.log_box.append(f"[{ts}] {msg}")
+
+    def _update_sample_counter(self):
+        label = self.label_combo.currentText()
+        label_count = 0
+        total_count = 0
+        if os.path.isdir(self.output_dir):
+            prefix = f"{label}."
+            for fname in os.listdir(self.output_dir):
+                if fname.endswith(".json"):
+                    total_count += 1
+                    if fname.startswith(prefix):
+                        label_count += 1
+        self.lbl_sample_count.setText(
+            f"Muestras de '{label}': {label_count}  (Total carpeta: {total_count})"
+        )
 
     # --- Eventos BLE ---
     def _on_scan_clicked(self):
@@ -519,6 +551,7 @@ class MainWindow(QMainWindow):
         if folder:
             self.output_dir = folder
             self.lbl_folder.setText(self.output_dir)
+            self._update_sample_counter()
             self._log(f"Carpeta de guardado: {self.output_dir}")
 
     # --- Máquina de estados de grabación ---
@@ -616,6 +649,7 @@ class MainWindow(QMainWindow):
             return
 
         filepath = self._save_edge_impulse_json()
+        self._update_sample_counter()
         filename = os.path.basename(filepath)
         dur_real = len(self.rec_values) / SAMPLE_RATE_HZ
 
