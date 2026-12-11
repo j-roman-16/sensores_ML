@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -28,25 +29,92 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# --- Configuración BLE y protocolo (idéntico al Arduino) ---
+# --- Configuración BLE y protocolo (idéntico al Arduino de 10 clases) ---
 TARGET_DEVICE_NAME = "GYMtector"
 SERVICE_UUID       = "19b20000-e8f2-537e-4f6c-d104768a1214"
 INFER_CHAR_UUID    = "19b20001-e8f2-537e-4f6c-d104768a1214"
 THRESH_CHAR_UUID   = "19b20002-e8f2-537e-4f6c-d104768a1214"
+N_ENTER_CHAR_UUID  = "19b20003-e8f2-537e-4f6c-d104768a1214"
+N_EXIT_CHAR_UUID   = "19b20004-e8f2-537e-4f6c-d104768a1214"
 
-PACKET_FORMAT = "<IIffffBHH"  # seq, ms, pB, pC, pT, pI, predCls, dspMs, classMs
-PACKET_SIZE   = struct.calcsize(PACKET_FORMAT)  # 29 bytes
+PACKET_FORMAT = "<II10fBBHH"  # seq, ms, probs[10], rawCls, predCls, dspMs, classMs
+PACKET_SIZE   = struct.calcsize(PACKET_FORMAT)  # 54 bytes
+CLASS_UNKNOWN = 255
 
-CLASS_NAMES = ["BICEPS", "CHEST", "TRICEPS", "IDLE"]
-CLASS_COLORS = [
-    "#ff3b30",  # BICEPS: Rojo
-    "#00e676",  # CHEST: Verde
-    "#2979ff",  # TRICEPS: Azul
-    "#ffffff",  # IDLE: Blanco
+# Orden alfabético exacto exportado por Edge Impulse
+CLASS_NAMES = [
+    "biceps-curl",
+    "biceps-hammer",
+    "biceps-incline-curl",
+    "chest-flat-press",
+    "chest-incline-press",
+    "idle",
+    "shoulder-lateral-raise",
+    "shoulder-press",
+    "triceps-french-press",
+    "triceps-pushdown",
 ]
-UNKNOWN_COLOR = "#95a5a6"
+
+# Etiquetas compactas en dos líneas para el eje X del diagrama de barras
+BAR_TICK_NAMES = [
+    "biceps\ncurl",
+    "biceps\nhammer",
+    "biceps\nincline",
+    "chest\nflat",
+    "chest\nincline",
+    "idle",
+    "shoulder\nlat-raise",
+    "shoulder\npress",
+    "triceps\nfrench",
+    "triceps\npushdown",
+]
+
+# Colores principales por grupo muscular (coinciden con el LED RGB del Arduino)
+GROUP_COLORS = {
+    "biceps":   "#ff3b30",  # Rojo
+    "chest":    "#00e676",  # Verde
+    "shoulder": "#ffd60a",  # Amarillo
+    "triceps":  "#2979ff",  # Azul
+    "idle":     "#ffffff",  # Blanco
+}
+UNKNOWN_COLOR = "#95a5a6"   # Gris (LED apagado)
+
+# Matices por subclase dentro de cada grupo para distinguir curvas en las gráficas
+SUBCLASS_COLORS = [
+    "#ff3b30",  # 0: biceps-curl (Rojo base)
+    "#ff7b72",  # 1: biceps-hammer (Rojo claro)
+    "#d63031",  # 2: biceps-incline-curl (Rojo oscuro)
+    "#00e676",  # 3: chest-flat-press (Verde base)
+    "#69f0ae",  # 4: chest-incline-press (Verde claro)
+    "#ffffff",  # 5: idle (Blanco)
+    "#ffd60a",  # 6: shoulder-lateral-raise (Amarillo base)
+    "#ffab00",  # 7: shoulder-press (Ámbar)
+    "#2979ff",  # 8: triceps-french-press (Azul base)
+    "#82b1ff",  # 9: triceps-pushdown (Azul claro)
+]
+
 DEFAULT_THRESHOLD = 0.60
-UI_REFRESH_MS = 50
+DEFAULT_N_ENTER   = 3
+DEFAULT_N_EXIT    = 2
+UI_REFRESH_MS     = 50
+
+
+def get_group_color(cls_idx: int) -> str:
+    """Devuelve el color hexadecimal del grupo muscular al que pertenece la clase."""
+    if cls_idx == CLASS_UNKNOWN or not (0 <= cls_idx < len(CLASS_NAMES)):
+        return UNKNOWN_COLOR
+    name = CLASS_NAMES[cls_idx]
+    if name.startswith("biceps"):
+        return GROUP_COLORS["biceps"]
+    if name.startswith("chest"):
+        return GROUP_COLORS["chest"]
+    if name.startswith("shoulder"):
+        return GROUP_COLORS["shoulder"]
+    if name.startswith("triceps"):
+        return GROUP_COLORS["triceps"]
+    if name == "idle":
+        return GROUP_COLORS["idle"]
+    return UNKNOWN_COLOR
 
 
 class BleInferenceBridge(QObject):
@@ -89,7 +157,21 @@ class BleInferenceBridge(QObject):
 
     def send_threshold(self, threshold_0_1: float):
         pct = max(1, min(99, int(round(threshold_0_1 * 100))))
-        asyncio.run_coroutine_threadsafe(self._send_threshold_coro(pct), self.loop)
+        asyncio.run_coroutine_threadsafe(
+            self._write_u8_coro(THRESH_CHAR_UUID, pct, f"umbral ({pct}%)"), self.loop
+        )
+
+    def send_n_enter(self, n_enter: int):
+        val = max(1, min(20, int(n_enter)))
+        asyncio.run_coroutine_threadsafe(
+            self._write_u8_coro(N_ENTER_CHAR_UUID, val, f"N_entrada ({val})"), self.loop
+        )
+
+    def send_n_exit(self, n_exit: int):
+        val = max(1, min(20, int(n_exit)))
+        asyncio.run_coroutine_threadsafe(
+            self._write_u8_coro(N_EXIT_CHAR_UUID, val, f"N_salida ({val})"), self.loop
+        )
 
     async def _scan_coro(self):
         try:
@@ -108,12 +190,21 @@ class BleInferenceBridge(QObject):
     def _notification_handler(self, _sender, data: bytearray):
         if len(data) != PACKET_SIZE:
             return
-        seq, ts_ms, p_b, p_c, p_t, p_i, pred_cls, dsp_ms, class_ms = struct.unpack(PACKET_FORMAT, data)
+        unpacked = struct.unpack(PACKET_FORMAT, data)
+        seq = unpacked[0]
+        ts_ms = unpacked[1]
+        probs_pct = [p * 100.0 for p in unpacked[2:12]]
+        raw_cls = unpacked[12]
+        pred_cls = unpacked[13]
+        dsp_ms = unpacked[14]
+        class_ms = unpacked[15]
+
         self.data_queue.put((
             time.monotonic(),
             seq,
             ts_ms,
-            [p_b * 100.0, p_c * 100.0, p_t * 100.0, p_i * 100.0],
+            probs_pct,
+            raw_cls,
             pred_cls,
             dsp_ms,
             class_ms,
@@ -149,31 +240,36 @@ class BleInferenceBridge(QObject):
             self.client = None
             self.disconnected.emit()
 
-    async def _send_threshold_coro(self, pct: int):
+    async def _write_u8_coro(self, char_uuid: str, value: int, label: str):
         if not self.client or not self.client.is_connected:
             return
         try:
-            await self.client.write_gatt_char(THRESH_CHAR_UUID, bytes([pct]), response=True)
+            await self.client.write_gatt_char(char_uuid, bytes([value]), response=True)
         except Exception as exc:
-            self.status_error.emit(f"Error enviando umbral ({pct}%): {exc}")
+            self.status_error.emit(f"Error enviando {label}: {exc}")
 
 
 class InferenceWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("GYMtector — Inferencia en tiempo real (BLE)")
-        self.resize(1240, 820)
+        self.setWindowTitle("GYMtector — Inferencia en tiempo real (10 clases | BLE)")
+        self.resize(1320, 860)
 
         self.data_queue: queue.Queue = queue.Queue()
         self.ble = BleInferenceBridge(self.data_queue)
 
         self.is_connected = False
         self.threshold = DEFAULT_THRESHOLD
+        self.n_enter = DEFAULT_N_ENTER
+        self.n_exit = DEFAULT_N_EXIT
         self.history_seconds = 30
-        self.last_predicted_label = None
-        self.latest_probs = [0.0, 0.0, 0.0, 0.0]
 
-        # Historial de inferencias: (monotonic_t, [pB, pC, pT, pI])
+        self.last_predicted_label = None
+        self.latest_probs = [0.0] * len(CLASS_NAMES)
+        self.latest_raw_cls = CLASS_UNKNOWN
+        self.latest_pred_cls = CLASS_UNKNOWN
+
+        # Historial de inferencias: (monotonic_t, [p0..p9])
         self.history: collections.deque = collections.deque(maxlen=600)
         self.rate_timestamps: collections.deque = collections.deque(maxlen=20)
 
@@ -215,10 +311,10 @@ class InferenceWindow(QMainWindow):
 
         # ==================== PANEL IZQUIERDO ====================
         left_widget = QWidget()
-        left_widget.setFixedWidth(330)
+        left_widget.setFixedWidth(340)
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(10)
+        left_layout.setSpacing(8)
         main_layout.addWidget(left_widget)
 
         # 1. Conexión BLE
@@ -242,7 +338,7 @@ class InferenceWindow(QMainWindow):
         ble_layout.addWidget(self.lbl_conn_status)
         left_layout.addWidget(ble_group)
 
-        # 2. Parámetros de visualización y umbral
+        # 2. Parámetros de umbral, histéresis y ventana
         cfg_group = QGroupBox("2. Configuración")
         cfg_layout = QVBoxLayout(cfg_group)
 
@@ -255,6 +351,22 @@ class InferenceWindow(QMainWindow):
         self.spin_threshold.setValue(DEFAULT_THRESHOLD)
         th_row.addWidget(self.spin_threshold)
         cfg_layout.addLayout(th_row)
+
+        nin_row = QHBoxLayout()
+        nin_row.addWidget(QLabel("N entrada (confirmar):"))
+        self.spin_n_enter = QSpinBox()
+        self.spin_n_enter.setRange(1, 20)
+        self.spin_n_enter.setValue(DEFAULT_N_ENTER)
+        nin_row.addWidget(self.spin_n_enter)
+        cfg_layout.addLayout(nin_row)
+
+        nout_row = QHBoxLayout()
+        nout_row.addWidget(QLabel("N salida (apagar):"))
+        self.spin_n_exit = QSpinBox()
+        self.spin_n_exit.setRange(1, 20)
+        self.spin_n_exit.setValue(DEFAULT_N_EXIT)
+        nout_row.addWidget(self.spin_n_exit)
+        cfg_layout.addLayout(nout_row)
 
         win_row = QHBoxLayout()
         win_row.addWidget(QLabel("Ventana temporal (s):"))
@@ -280,16 +392,22 @@ class InferenceWindow(QMainWindow):
         metrics_layout.addWidget(self.lbl_conf)
         left_layout.addWidget(metrics_group)
 
-        # 4. Leyenda de colores LED / pantalla
-        legend_group = QGroupBox("4. Código de colores")
-        legend_layout = QVBoxLayout(legend_group)
-        for name, color in zip(CLASS_NAMES, CLASS_COLORS):
-            lbl = QLabel(f"●  {name}")
-            lbl.setStyleSheet(f"color: {color}; font-weight: bold;")
-            legend_layout.addWidget(lbl)
-        lbl_unk = QLabel("○  DESCONOCIDO (LED apagado)")
-        lbl_unk.setStyleSheet(f"color: {UNKNOWN_COLOR};")
-        legend_layout.addWidget(lbl_unk)
+        # 4. Leyenda de colores por grupo muscular (LED / pantalla)
+        legend_group = QGroupBox("4. Código de colores por grupo")
+        legend_grid = QGridLayout(legend_group)
+        legend_items = [
+            ("● BICEPS (3)", GROUP_COLORS["biceps"], True),
+            ("● CHEST (2)", GROUP_COLORS["chest"], True),
+            ("● SHOULDER (2)", GROUP_COLORS["shoulder"], True),
+            ("● TRICEPS (2)", GROUP_COLORS["triceps"], True),
+            ("● IDLE (1)", GROUP_COLORS["idle"], True),
+            ("○ UNKNOWN (LED off)", UNKNOWN_COLOR, False),
+        ]
+        for idx, (text, color, bold) in enumerate(legend_items):
+            lbl = QLabel(text)
+            weight = "bold" if bold else "normal"
+            lbl.setStyleSheet(f"color: {color}; font-weight: {weight};")
+            legend_grid.addWidget(lbl, idx // 2, idx % 2)
         left_layout.addWidget(legend_group)
 
         # 5. Registro de eventos
@@ -303,50 +421,54 @@ class InferenceWindow(QMainWindow):
         right_layout.setSpacing(10)
         main_layout.addLayout(right_layout, 1)
 
-        # --- Bloque superior: Texto gigante con la clase predicha ---
+        # --- Bloque superior: Texto gigante (predictedClass) + pequeño (rawClass) ---
         banner_frame = QFrame()
         banner_frame.setStyleSheet(
             "QFrame { background-color: #202225; border: 1px solid #35393f; border-radius: 8px; }"
         )
         banner_layout = QVBoxLayout(banner_frame)
         banner_layout.setContentsMargins(16, 12, 16, 12)
+        banner_layout.setSpacing(6)
 
         self.lbl_prediction = QLabel("ESPERANDO DATOS...")
         self.lbl_prediction.setAlignment(Qt.AlignCenter)
-        pred_font = QFont("Segoe UI", 46, QFont.Bold)
+        pred_font = QFont("Segoe UI", 40, QFont.Bold)
         self.lbl_prediction.setFont(pred_font)
         self.lbl_prediction.setStyleSheet(f"color: {UNKNOWN_COLOR}; border: none;")
 
         self.lbl_pred_sub = QLabel("Conecta el dispositivo GYMtector por BLE")
         self.lbl_pred_sub.setAlignment(Qt.AlignCenter)
-        self.lbl_pred_sub.setStyleSheet("color: #adb5bd; font-size: 14px; border: none;")
+        self.lbl_pred_sub.setTextFormat(Qt.RichText)
+        self.lbl_pred_sub.setStyleSheet("color: #adb5bd; font-size: 15px; border: none;")
 
         banner_layout.addWidget(self.lbl_prediction)
         banner_layout.addWidget(self.lbl_pred_sub)
         right_layout.addWidget(banner_frame, 2)
 
-        # --- Bloque medio: Diagrama de barras con los 4 porcentajes ---
-        self.bar_plot = pg.PlotWidget(title="Probabilidades actuales (%)")
-        self.bar_plot.setYRange(0, 108, padding=0)
-        self.bar_plot.setXRange(-0.6, 3.6, padding=0)
+        # --- Bloque medio: Diagrama de barras con los 10 porcentajes ---
+        num_classes = len(CLASS_NAMES)
+        self.bar_plot = pg.PlotWidget(title="Probabilidades actuales por ejercicio (%)")
+        self.bar_plot.setYRange(0, 110, padding=0)
+        self.bar_plot.setXRange(-0.6, num_classes - 0.4, padding=0)
         self.bar_plot.setLabel("left", "Probabilidad", units="%")
         self.bar_plot.showGrid(x=False, y=True, alpha=0.25)
         self.bar_plot.setMouseEnabled(x=False, y=False)
-        self.bar_plot.getAxis("bottom").setTicks([list(enumerate(CLASS_NAMES))])
+        self.bar_plot.getAxis("bottom").setTicks([list(enumerate(BAR_TICK_NAMES))])
+        self.bar_plot.getAxis("bottom").setHeight(36)
 
         self.bar_item = pg.BarGraphItem(
-            x=np.arange(4),
-            height=np.zeros(4),
-            width=0.52,
-            brushes=[pg.mkBrush(c) for c in CLASS_COLORS],
+            x=np.arange(num_classes),
+            height=np.zeros(num_classes),
+            width=0.56,
+            brushes=[pg.mkBrush(c) for c in SUBCLASS_COLORS],
             pen=pg.mkPen("#111111", width=1),
         )
         self.bar_plot.addItem(self.bar_item)
 
         self.bar_labels = []
-        for idx, color in enumerate(CLASS_COLORS):
+        for idx, color in enumerate(SUBCLASS_COLORS):
             txt = pg.TextItem("0.0%", color=color, anchor=(0.5, 1.0))
-            txt.setFont(QFont("Segoe UI", 11, QFont.Bold))
+            txt.setFont(QFont("Segoe UI", 9, QFont.Bold))
             txt.setPos(idx, 2.0)
             self.bar_plot.addItem(txt)
             self.bar_labels.append(txt)
@@ -367,11 +489,14 @@ class InferenceWindow(QMainWindow):
         self.time_plot.setLabel("bottom", "Tiempo relativo", units="s")
         self.time_plot.showGrid(x=True, y=True, alpha=0.25)
         self.time_plot.setMouseEnabled(x=False, y=False)
-        self.time_plot.addLegend(offset=(10, 10))
+
+        legend = self.time_plot.addLegend(offset=(10, 10))
+        if hasattr(legend, "setColumnCount"):
+            legend.setColumnCount(2)
 
         self.time_curves = []
-        for name, color in zip(CLASS_NAMES, CLASS_COLORS):
-            pen = pg.mkPen(color, width=2.2)
+        for name, color in zip(CLASS_NAMES, SUBCLASS_COLORS):
+            pen = pg.mkPen(color, width=2.0)
             curve = self.time_plot.plot([], [], pen=pen, name=name)
             self.time_curves.append(curve)
 
@@ -388,6 +513,8 @@ class InferenceWindow(QMainWindow):
         self.btn_connect.clicked.connect(self._on_connect_clicked)
         self.btn_clear.clicked.connect(self._on_clear_clicked)
         self.spin_threshold.valueChanged.connect(self._on_threshold_changed)
+        self.spin_n_enter.valueChanged.connect(self._on_n_enter_changed)
+        self.spin_n_exit.valueChanged.connect(self._on_n_exit_changed)
         self.spin_window.valueChanged.connect(self._on_window_changed)
 
         self.ble.scan_finished.connect(self._on_scan_finished)
@@ -438,11 +565,18 @@ class InferenceWindow(QMainWindow):
         self.lbl_conn_status.setText(f"Estado: Conectado ({name} | {addr})")
         self.lbl_conn_status.setStyleSheet("font-weight: bold; color: #00e676;")
         self._log(f"Conectado a {name} ({addr}).")
-        # Sincronizar el umbral configurado en la app con el Arduino
+
+        # Sincronizar umbral y parámetros de histéresis con el Arduino
         self.ble.send_threshold(self.threshold)
+        self.ble.send_n_enter(self.n_enter)
+        self.ble.send_n_exit(self.n_exit)
 
     def _on_ble_disconnected(self):
         self.is_connected = False
+        self.latest_raw_cls = CLASS_UNKNOWN
+        self.latest_pred_cls = CLASS_UNKNOWN
+        self.last_predicted_label = None
+
         self.btn_connect.setText("Conectar")
         self.btn_connect.setEnabled(self.device_combo.count() > 0)
         self.btn_scan.setEnabled(True)
@@ -460,8 +594,16 @@ class InferenceWindow(QMainWindow):
         self.time_thresh_line.setPos(pct)
         if self.is_connected:
             self.ble.send_threshold(value)
-        if self.history:
-            self._update_banner(self.latest_probs)
+
+    def _on_n_enter_changed(self, value: int):
+        self.n_enter = value
+        if self.is_connected:
+            self.ble.send_n_enter(value)
+
+    def _on_n_exit_changed(self, value: int):
+        self.n_exit = value
+        if self.is_connected:
+            self.ble.send_n_exit(value)
 
     def _on_window_changed(self, seconds: int):
         self.history_seconds = seconds
@@ -475,26 +617,42 @@ class InferenceWindow(QMainWindow):
         self._log("Gráfica temporal limpiada.")
 
     # --- Actualización en tiempo real ---
-    def _update_banner(self, probs_pct: list[float]):
+    def _update_banner(self, probs_pct: list[float], raw_cls: int, pred_cls: int):
         best_idx = int(np.argmax(probs_pct))
         best_val = probs_pct[best_idx]
-        if best_val >= self.threshold * 100.0:
-            label = CLASS_NAMES[best_idx]
-            color = CLASS_COLORS[best_idx]
-            sub = f"Confianza: {best_val:.1f} %   (umbral: {self.threshold * 100:.0f} %)"
-        else:
-            label = "DESCONOCIDO"
-            color = UNKNOWN_COLOR
-            sub = f"Incertidumbre — máx. {CLASS_NAMES[best_idx]} ({best_val:.1f} % < {self.threshold * 100:.0f} %)"
 
-        self.lbl_prediction.setText(label)
-        self.lbl_prediction.setStyleSheet(f"color: {color}; border: none;")
-        self.lbl_pred_sub.setText(sub)
+        # 1. Clase estabilizada (predictedClass) en grande con color de su grupo
+        if 0 <= pred_cls < len(CLASS_NAMES):
+            pred_label = CLASS_NAMES[pred_cls].upper()
+            pred_color = get_group_color(pred_cls)
+        else:
+            pred_label = "DESCONOCIDO"
+            pred_color = UNKNOWN_COLOR
+
+        self.lbl_prediction.setText(pred_label)
+        self.lbl_prediction.setStyleSheet(f"color: {pred_color}; border: none;")
+
+        # 2. Clase instantánea (rawClass) en pequeño con color de su grupo
+        if 0 <= raw_cls < len(CLASS_NAMES):
+            raw_label = f"{CLASS_NAMES[raw_cls].upper()} ({probs_pct[raw_cls]:.1f} %)"
+            raw_color = get_group_color(raw_cls)
+        else:
+            raw_label = f"DESCONOCIDO (máx. {CLASS_NAMES[best_idx]} {best_val:.1f} %)"
+            raw_color = UNKNOWN_COLOR
+
+        sub_html = (
+            f"Instantánea (raw): "
+            f"<span style='color:{raw_color}; font-weight:bold;'>{raw_label}</span>"
+            f"&nbsp;&nbsp;|&nbsp;&nbsp;"
+            f"Histéresis: N<sub>in</sub>={self.n_enter}, N<sub>out</sub>={self.n_exit} "
+            f"(umbral {self.threshold * 100:.0f} %)"
+        )
+        self.lbl_pred_sub.setText(sub_html)
         self.lbl_conf.setText(f"Confianza máxima: {best_val:.1f} % ({CLASS_NAMES[best_idx]})")
 
-        if label != self.last_predicted_label:
-            self.last_predicted_label = label
-            self._log(f"Predicción -> {label} ({best_val:.1f} %)")
+        if pred_label != self.last_predicted_label:
+            self.last_predicted_label = pred_label
+            self._log(f"Clase estable -> {pred_label}  [raw: {raw_label}]")
 
     def _refresh_bar_plot(self, probs_pct: list[float]):
         self.bar_item.setOpts(height=probs_pct)
@@ -507,14 +665,15 @@ class InferenceWindow(QMainWindow):
             return
         now_t = self.history[-1][0]
         cutoff = now_t - self.history_seconds
+        num_classes = len(CLASS_NAMES)
         xs = []
-        ys = [[], [], [], []]
+        ys = [[] for _ in range(num_classes)]
         for t, probs in self.history:
             if t >= cutoff:
                 xs.append(t - now_t)
-                for c in range(4):
+                for c in range(num_classes):
                     ys[c].append(probs[c])
-        for c in range(4):
+        for c in range(num_classes):
             self.time_curves[c].setData(xs, ys[c])
 
     def _process_incoming(self):
@@ -523,11 +682,22 @@ class InferenceWindow(QMainWindow):
 
         while True:
             try:
-                arrival_t, _seq, _ts_ms, probs_pct, _pred_cls, dsp_ms, class_ms = self.data_queue.get_nowait()
+                (
+                    arrival_t,
+                    _seq,
+                    _ts_ms,
+                    probs_pct,
+                    raw_cls,
+                    pred_cls,
+                    dsp_ms,
+                    class_ms,
+                ) = self.data_queue.get_nowait()
             except queue.Empty:
                 break
 
             self.latest_probs = probs_pct
+            self.latest_raw_cls = raw_cls
+            self.latest_pred_cls = pred_cls
             self.history.append((arrival_t, probs_pct))
             self.rate_timestamps.append(arrival_t)
             last_timing = (dsp_ms, class_ms)
@@ -536,7 +706,7 @@ class InferenceWindow(QMainWindow):
         if not updated:
             return
 
-        self._update_banner(self.latest_probs)
+        self._update_banner(self.latest_probs, self.latest_raw_cls, self.latest_pred_cls)
         self._refresh_bar_plot(self.latest_probs)
         self._refresh_time_plot()
 
